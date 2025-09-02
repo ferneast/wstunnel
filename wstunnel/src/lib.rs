@@ -9,6 +9,7 @@ mod test_integrations;
 pub mod tunnel;
 
 use crate::config::{Client, DEFAULT_CLIENT_UPGRADE_PATH_PREFIX, Server};
+use crate::executor::DefaultTokioExecutor;
 use crate::executor::{TokioExecutor, TokioExecutorRef};
 use crate::protocols::dns::DnsResolver;
 use crate::protocols::tls;
@@ -24,19 +25,130 @@ use crate::tunnel::server::{TlsServerConfig, WsServer, WsServerConfig};
 use crate::tunnel::transport::{TransportAddr, TransportScheme};
 use crate::tunnel::{RemoteAddr, to_host_port};
 use anyhow::{Context, anyhow};
+use clap::Parser;
 use futures_util::future::BoxFuture;
 use hyper::header::HOST;
 use hyper::http::HeaderValue;
 use log::debug;
 use parking_lot::{Mutex, RwLock};
+use std::ffi::CStr;
+use std::ffi::c_char;
+use std::io;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::select;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
+use tracing::warn;
 use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::Directive;
 use url::Url;
+/// Use Websocket or HTTP2 protocol to tunnel {TCP,UDP} traffic
+/// wsTunnelClient <---> wsTunnelServer <---> RemoteHost
+#[derive(clap::Parser, Debug)]
+#[command(author, version, about, verbatim_doc_comment, long_about = None)]
+pub struct Wstunnel {
+    #[command(subcommand)]
+    commands: Commands,
+
+    /// Disable color output in logs
+    #[arg(long, global = true, verbatim_doc_comment, env = "NO_COLOR")]
+    no_color: Option<String>,
+
+    /// *WARNING* The flag does nothing, you need to set the env variable *WARNING*
+    /// Control the number of threads that will be used.
+    /// By default, it is equal the number of cpus
+    #[arg(
+        long,
+        global = true,
+        value_name = "INT",
+        verbatim_doc_comment,
+        env = "TOKIO_WORKER_THREADS"
+    )]
+    nb_worker_threads: Option<u32>,
+
+    /// Control the log verbosity. i.e: TRACE, DEBUG, INFO, WARN, ERROR, OFF
+    /// for more details: https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#example-syntax
+    #[arg(
+        long,
+        global = true,
+        value_name = "LOG_LEVEL",
+        verbatim_doc_comment,
+        env = "RUST_LOG",
+        default_value = "INFO"
+    )]
+    log_lvl: String,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum Commands {
+    Client(Box<Client>),
+    Server(Box<Server>),
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wstunnel_run(args: *const c_char) -> () {
+    let c_str = unsafe { CStr::from_ptr(args) };
+    let s = c_str.to_str().unwrap().to_string();
+    let args = s.split(' ');
+    let args = Wstunnel::parse_from(args);
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async move { wstunnel_async_main(args).await })
+}
+
+async fn wstunnel_async_main(args: Wstunnel) {
+    // Setup logging
+    let mut env_filter = EnvFilter::builder().parse(&args.log_lvl).expect("Invalid log level");
+    if !(args.log_lvl.contains("h2::") || args.log_lvl.contains("h2=")) {
+        env_filter = env_filter.add_directive(Directive::from_str("h2::codec=off").expect("Invalid log directive"));
+    }
+    let logger = tracing_subscriber::fmt()
+        .with_ansi(args.no_color.is_none())
+        .with_env_filter(env_filter);
+
+    // stdio tunnel capture stdio, so need to log into stderr
+    if let Commands::Client(args) = &args.commands {
+        if args
+            .local_to_remote
+            .iter()
+            .filter(|x| matches!(x.local_protocol, LocalProtocol::Stdio { .. }))
+            .count()
+            > 0
+        {
+            logger.with_writer(io::stderr).init();
+        } else {
+            logger.init()
+        }
+    } else {
+        logger.init();
+    };
+    if let Err(err) = fdlimit::raise_fd_limit() {
+        warn!("Failed to set soft filelimit to hard file limit: {}", err)
+    }
+
+    match args.commands {
+        Commands::Client(args) => {
+            run_client(*args, DefaultTokioExecutor::default())
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("Cannot start wstunnel client: {err:?}");
+                });
+        }
+        Commands::Server(args) => {
+            run_server(*args, DefaultTokioExecutor::default())
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("Cannot start wstunnel server: {err:?}");
+                });
+        }
+    }
+}
 
 pub async fn run_client(args: Client, executor: impl TokioExecutor) -> anyhow::Result<()> {
     let tunnels = create_client_tunnels(args, executor.ref_clone()).await?;
