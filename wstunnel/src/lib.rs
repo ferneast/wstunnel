@@ -33,7 +33,6 @@ use log::debug;
 use parking_lot::{Mutex, RwLock};
 use std::ffi::CStr;
 use std::ffi::c_char;
-use std::io;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,8 +41,6 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tracing::warn;
 use tracing::{error, info};
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::Directive;
 use url::Url;
 /// Use Websocket or HTTP2 protocol to tunnel {TCP,UDP} traffic
 /// wsTunnelClient <---> wsTunnelServer <---> RemoteHost
@@ -103,31 +100,6 @@ pub unsafe extern "C" fn wstunnel_run(args: *const c_char) -> () {
 }
 
 async fn wstunnel_async_main(args: Wstunnel) {
-    // Setup logging
-    let mut env_filter = EnvFilter::builder().parse(&args.log_lvl).expect("Invalid log level");
-    if !(args.log_lvl.contains("h2::") || args.log_lvl.contains("h2=")) {
-        env_filter = env_filter.add_directive(Directive::from_str("h2::codec=off").expect("Invalid log directive"));
-    }
-    let logger = tracing_subscriber::fmt()
-        .with_ansi(args.no_color.is_none())
-        .with_env_filter(env_filter);
-
-    // stdio tunnel capture stdio, so need to log into stderr
-    if let Commands::Client(args) = &args.commands {
-        if args
-            .local_to_remote
-            .iter()
-            .filter(|x| matches!(x.local_protocol, LocalProtocol::Stdio { .. }))
-            .count()
-            > 0
-        {
-            logger.with_writer(io::stderr).init();
-        } else {
-            logger.init()
-        }
-    } else {
-        logger.init();
-    };
     if let Err(err) = fdlimit::raise_fd_limit() {
         warn!("Failed to set soft filelimit to hard file limit: {}", err)
     }
@@ -137,14 +109,14 @@ async fn wstunnel_async_main(args: Wstunnel) {
             run_client(*args, DefaultTokioExecutor::default())
                 .await
                 .unwrap_or_else(|err| {
-                    panic!("Cannot start wstunnel client: {err:?}");
+                    println!("Cannot start wstunnel client: {err:?}");
                 });
         }
         Commands::Server(args) => {
             run_server(*args, DefaultTokioExecutor::default())
                 .await
                 .unwrap_or_else(|err| {
-                    panic!("Cannot start wstunnel server: {err:?}");
+                    println!("Cannot start wstunnel server: {err:?}");
                 });
         }
     }
