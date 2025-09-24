@@ -13,6 +13,7 @@ echo "pwd: ${PWD}"
 
 export MACOSX_DEPLOYMENT_TARGET=11.0
 export IPHONEOS_DEPLOYMENT_TARGET=14.3
+export TVOS_DEPLOYMENT_TARGET=14.3
 
 ${RUSTUP_CMD} update
 ${RUSTUP_CMD} default stable
@@ -29,6 +30,7 @@ ${CARGO_CMD} build --target=aarch64-apple-ios-sim -p wstunnel --features "clap" 
 
 ${CARGO_CMD} build --target=aarch64-apple-darwin -p wstunnel --features "clap" -r
 ${CARGO_CMD} build --target=x86_64-apple-darwin -p wstunnel --features "clap" -r
+${CARGO_CMD} +nightly build -Zbuild-std --target=aarch64-apple-tvos -p wstunnel --features "clap" -r
 
 rm -rf "../libwstunnelios_Simulator.a"
 lipo -create "target/aarch64-apple-ios-sim/release/libwstunnel.a" "target/x86_64-apple-ios/release/libwstunnel.a" -o "../libwstunnelios_Simulator.a"
