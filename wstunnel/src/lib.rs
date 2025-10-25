@@ -90,7 +90,13 @@ pub unsafe extern "C" fn wstunnel_run(args: *const c_char) -> () {
     let c_str = unsafe { CStr::from_ptr(args) };
     let s = c_str.to_str().unwrap().to_string();
     let args = s.split(' ');
-    let args = Wstunnel::parse_from(args);
+    let args = match Wstunnel::try_parse_from(args) {
+        Ok(args) => args,
+        Err(err) => {
+            println!("Cannot parse arguments: {err:?}");
+            return;
+        }
+    };
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
