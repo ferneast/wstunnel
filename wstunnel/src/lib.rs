@@ -30,11 +30,14 @@ use futures_util::future::BoxFuture;
 use hyper::header::HOST;
 use hyper::http::HeaderValue;
 use log::debug;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
+use parking_lot::RwLock;
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::ffi::c_char;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::select;
 use tokio::sync::oneshot;
@@ -42,6 +45,18 @@ use tokio::task::JoinSet;
 use tracing::warn;
 use tracing::{error, info};
 use url::Url;
+
+// Global shared Tokio runtime - initialized once and reused
+static GLOBAL_RUNTIME: OnceLock<Arc<tokio::runtime::Runtime>> = OnceLock::new();
+
+// Global storage for task handles
+static TASK_HANDLES: Mutex<Option<HashMap<u64, TaskHandle>>> = Mutex::new(None);
+static NEXT_HANDLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct TaskHandle {
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join_handle: tokio::task::JoinHandle<()>,
+}
 /// Use Websocket or HTTP2 protocol to tunnel {TCP,UDP} traffic
 /// wsTunnelClient <---> wsTunnelServer <---> RemoteHost
 #[derive(clap::Parser, Debug)]
@@ -86,23 +101,136 @@ pub enum Commands {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wstunnel_run(args: *const c_char) -> () {
+pub unsafe extern "C" fn wstunnel_run(args: *const c_char) -> u64 {
     let c_str = unsafe { CStr::from_ptr(args) };
     let s = c_str.to_str().unwrap().to_string();
     let args = s.split(' ');
     let args = match Wstunnel::try_parse_from(args) {
         Ok(args) => args,
         Err(err) => {
-            println!("Cannot parse arguments: {err:?}");
-            return;
+            error!("Cannot parse arguments: {err:?}");
+            return 0;
         }
     };
 
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async move { wstunnel_async_main(args).await })
+    // Get or initialize the shared global runtime
+    // Try to get existing runtime first
+    let runtime = if let Some(rt) = GLOBAL_RUNTIME.get() {
+        rt
+    } else {
+        // Need to initialize - try to do so
+        info!("Initializing shared Tokio runtime");
+        match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("wstunnel-worker")
+            .build()
+        {
+            Ok(rt) => {
+                let arc_rt = Arc::new(rt);
+                // Try to store it - this might fail if another thread initialized first
+                match GLOBAL_RUNTIME.set(arc_rt.clone()) {
+                    Ok(_) => {
+                        info!("Shared Tokio runtime initialized successfully");
+                        GLOBAL_RUNTIME.get().unwrap()
+                    }
+                    Err(_) => {
+                        // Another thread won the race, use theirs
+                        info!("Shared Tokio runtime already initialized by another thread");
+                        GLOBAL_RUNTIME.get().unwrap()
+                    }
+                }
+            }
+            Err(err) => {
+                // Cannot create runtime - return error
+                error!("FATAL: Cannot create Tokio runtime: {err:?}");
+                error!("This usually indicates system resource exhaustion (threads, memory, etc.)");
+                return 0;
+            }
+        }
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let handle_id = NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+    // Spawn the main task on the shared runtime
+    let join_handle = runtime.spawn(async move {
+        select! {
+            _ = wstunnel_async_main(args) => {
+                info!("wstunnel_async_main completed for handle {}", handle_id);
+            }
+            _ = shutdown_rx => {
+                info!("wstunnel received shutdown signal for handle {}", handle_id);
+            }
+        }
+    });
+
+    // Store the task handle and join handle
+    {
+        let mut handles = TASK_HANDLES.lock();
+        if handles.is_none() {
+            *handles = Some(HashMap::new());
+        }
+        handles.as_mut().unwrap().insert(handle_id, TaskHandle {
+            shutdown_tx: Some(shutdown_tx),
+            join_handle,
+        });
+    }
+
+    info!("wstunnel task started with handle: {}", handle_id);
+    handle_id
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wstunnel_shutdown(handle_id: u64) -> () {
+    info!("wstunnel_shutdown called for handle {}", handle_id);
+
+    // Remove the task handle from the map
+    let handle = {
+        let mut handles = TASK_HANDLES.lock();
+        handles.as_mut().and_then(|map| map.remove(&handle_id))
+    };
+
+    if let Some(mut handle) = handle {
+        // Send shutdown signal to the task
+        if let Some(shutdown_tx) = handle.shutdown_tx.take() {
+            let _ = shutdown_tx.send(());
+            info!("Sent shutdown signal to task {}", handle_id);
+        }
+
+        // Wait for the task to complete with timeout
+        // We need to block on the async join_handle from a sync context
+        if let Some(runtime) = GLOBAL_RUNTIME.get() {
+            let timeout_duration = Duration::from_secs(10);
+            let start = std::time::Instant::now();
+
+            // Use block_on to wait for the task to finish
+            match runtime.block_on(async {
+                tokio::time::timeout(timeout_duration, handle.join_handle).await
+            }) {
+                Ok(Ok(())) => {
+                    let elapsed = start.elapsed();
+                    info!("wstunnel task {} completed cleanly in {:?}", handle_id, elapsed);
+                }
+                Ok(Err(join_err)) => {
+                    warn!("wstunnel task {} panicked: {:?}", handle_id, join_err);
+                }
+                Err(_) => {
+                    warn!("wstunnel task {} did not finish within timeout, aborting", handle_id);
+                    // Task will be dropped here, which aborts it
+                }
+            }
+        } else {
+            error!("Cannot wait for task completion: runtime not initialized");
+        }
+
+        info!("wstunnel_shutdown completed for handle {}", handle_id);
+    } else {
+        error!("wstunnel_shutdown: invalid handle {}", handle_id);
+    }
+
+    // Note: We intentionally do NOT shutdown the shared runtime
+    // The runtime persists across all wstunnel instances and will be
+    // cleaned up when the process exits
 }
 
 async fn wstunnel_async_main(args: Wstunnel) {

@@ -5,4 +5,8 @@
 
 #include <stdint.h>
 
-void wstunnel_run(const char *args);
+// Returns a handle ID (non-zero on success, 0 on failure)
+uint64_t wstunnel_run(const char *args);
+
+// Shuts down the wstunnel runtime and cleans up all resources
+void wstunnel_shutdown(uint64_t handle_id);
