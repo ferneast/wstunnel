@@ -209,6 +209,179 @@ async fn test_udp_tunnel(
     assert_eq!(&buf[..6], b"world!");
 }
 
+// ///////////////////////////////
+// FFI shutdown
+// ///////////////////////////////
+
+#[derive(Debug)]
+enum ProxyEvent {
+    Accepted,
+    ClientClosed,
+}
+
+/// Bind to port 0 and hand the port back, so tests that must name a port in
+/// an argument string don't collide with each other.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+async fn run_udp_echo(socket: tokio::net::UdpSocket) {
+    let mut buf = [0u8; 1500];
+    while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+        let _ = socket.send_to(&buf[..n], peer).await;
+    }
+}
+
+/// TCP pass-through in front of the wstunnel server. It reports each
+/// connection it relays and the moment the wstunnel client closes it, which
+/// the server itself does not expose.
+async fn run_reporting_proxy(
+    listener: tokio::net::TcpListener,
+    upstream: SocketAddr,
+    events: tokio::sync::mpsc::UnboundedSender<ProxyEvent>,
+) {
+    while let Ok((client, _)) = listener.accept().await {
+        let events = events.clone();
+        tokio::spawn(async move {
+            let Ok(server) = tokio::net::TcpStream::connect(upstream).await else {
+                return;
+            };
+            let _ = events.send(ProxyEvent::Accepted);
+            let (mut client_rx, mut client_tx) = client.into_split();
+            let (mut server_rx, mut server_tx) = server.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut server_rx, &mut client_tx).await;
+            });
+            let _ = tokio::io::copy(&mut client_rx, &mut server_tx).await;
+            let _ = events.send(ProxyEvent::ClientClosed);
+        });
+    }
+}
+
+/// Start a wstunnel server, a UDP echo target and the reporting proxy.
+/// Returns the proxy port and the echo port.
+async fn start_server_behind_proxy(events: tokio::sync::mpsc::UnboundedSender<ProxyEvent>) -> (u16, u16) {
+    let server_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+    let server_config = WsServerConfig {
+        socket_so_mark: SoMark::new(None),
+        bind: server_addr,
+        websocket_ping_frequency: Some(Duration::from_secs(10)),
+        timeout_connect: Duration::from_secs(10),
+        websocket_mask_frame: false,
+        tls: None,
+        dns_resolver: dns_resolver(),
+        restriction_config: None,
+        http_proxy: None,
+        remote_server_idle_timeout: Duration::from_secs(30),
+    };
+    let server = WsServer::new(server_config, DefaultTokioExecutor::default());
+    tokio::spawn(server.serve(no_restrictions()));
+    while tokio::net::TcpStream::connect(server_addr).await.is_err() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let echo_port = echo.local_addr().unwrap().port();
+    tokio::spawn(run_udp_echo(echo));
+
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    tokio::spawn(run_reporting_proxy(proxy, server_addr, events));
+
+    (proxy_port, echo_port)
+}
+
+async fn udp_round_trip(tunnel: SocketAddr) -> bool {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(tunnel).await.unwrap();
+    let mut buf = [0u8; 64];
+    for _ in 0..20 {
+        let _ = socket.send(b"ping").await;
+        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(500), socket.recv(&mut buf)).await {
+            if &buf[..n] == b"ping" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Drain whatever the proxy has reported so far into the two counters.
+fn drain_proxy_events(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<ProxyEvent>,
+    accepted: &mut usize,
+    closed: &mut usize,
+) {
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ProxyEvent::Accepted => *accepted += 1,
+            ProxyEvent::ClientClosed => *closed += 1,
+        }
+    }
+}
+
+/// `wstunnel_shutdown` has to take down everything its instance started: the
+/// websocket connection to the server and the local UDP listener. Both live in
+/// tasks spawned off the instance's main future, and the runtime is shared by
+/// every instance, so ending that future alone leaves them running for the
+/// rest of the process (seen in the app as a stale connection on the previous
+/// network interface after every network change).
+#[test]
+fn test_ffi_shutdown_closes_tunnel() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (proxy_port, echo_port) = rt.block_on(start_server_behind_proxy(events_tx));
+
+    // Same shape as ObfuscationConfig.Wstunnel.generateRunCmd() in the app.
+    let tunnel_port = free_port();
+    let args = std::ffi::CString::new(format!(
+        "wstunnel client -L udp://127.0.0.1:{tunnel_port}:127.0.0.1:{echo_port}?timeout_sec=0 ws://127.0.0.1:{proxy_port}"
+    ))
+    .unwrap();
+    let handle = unsafe { crate::wstunnel_run(args.as_ptr()) };
+    assert_ne!(handle, 0, "wstunnel_run failed");
+
+    let tunnel_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tunnel_port));
+    assert!(rt.block_on(udp_round_trip(tunnel_addr)), "no echo through the tunnel");
+    let (mut accepted, mut closed) = (0, 0);
+    drain_proxy_events(&mut events, &mut accepted, &mut closed);
+    assert!(accepted > closed, "the round trip left no open websocket connection");
+
+    // Called outside any runtime, like the app calls it.
+    unsafe { crate::wstunnel_shutdown(handle) };
+
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while closed < accepted && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drain_proxy_events(&mut events, &mut accepted, &mut closed);
+        }
+    });
+    assert_eq!(
+        closed,
+        accepted,
+        "{} websocket connection(s) still open after wstunnel_shutdown",
+        accepted - closed
+    );
+
+    // A live listener would open a fresh websocket connection for a new sender.
+    let accepted_before = accepted;
+    rt.block_on(async {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let _ = socket.send_to(b"ping", tunnel_addr).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    });
+    drain_proxy_events(&mut events, &mut accepted, &mut closed);
+    assert_eq!(
+        accepted, accepted_before,
+        "the UDP listener still accepts after wstunnel_shutdown"
+    );
+}
+
 //#[rstest]
 //#[timeout(Duration::from_secs(10))]
 //#[tokio::test]

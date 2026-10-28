@@ -9,7 +9,7 @@ mod test_integrations;
 pub mod tunnel;
 
 use crate::config::{Client, DEFAULT_CLIENT_UPGRADE_PATH_PREFIX, Server};
-use crate::executor::DefaultTokioExecutor;
+use crate::executor::JoinSetTokioExecutor;
 use crate::executor::{TokioExecutor, TokioExecutorRef};
 use crate::protocols::dns::DnsResolver;
 use crate::protocols::tls;
@@ -159,7 +159,7 @@ pub unsafe extern "C" fn wstunnel_run(args: *const c_char) -> u64 {
                 info!("wstunnel_async_main completed for handle {}", handle_id);
             }
             _ = shutdown_rx => {
-                info!("wstunnel received shutdown signal for handle {}", handle_id);
+                info!("wstunnel received shutdown signal for handle {}, its tunnel tasks are aborted", handle_id);
             }
         }
     });
@@ -238,16 +238,22 @@ async fn wstunnel_async_main(args: Wstunnel) {
         warn!("Failed to set soft filelimit to hard file limit: {}", err)
     }
 
+    // Every task this instance spawns (listeners, one per tunnelled connection)
+    // goes into this JoinSet. Dropping the executor aborts them all, and it is
+    // dropped with this future when wstunnel_shutdown cancels it. Spawning onto
+    // the bare runtime handle instead would detach them, and the shared runtime
+    // never stops, so they would outlive the instance.
+    let executor = JoinSetTokioExecutor::default();
     match args.commands {
         Commands::Client(args) => {
-            run_client(*args, DefaultTokioExecutor::default())
+            run_client(*args, executor)
                 .await
                 .unwrap_or_else(|err| {
                     println!("Cannot start wstunnel client: {err:?}");
                 });
         }
         Commands::Server(args) => {
-            run_server(*args, DefaultTokioExecutor::default())
+            run_server(*args, executor)
                 .await
                 .unwrap_or_else(|err| {
                     println!("Cannot start wstunnel server: {err:?}");
