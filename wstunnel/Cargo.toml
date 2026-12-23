@@ -39,8 +39,9 @@ pin-project = "1"
 notify = { version = "8.1.0", features = [] }
 httparse = { version = "1.10.1", features = [] }
 
-rustls-native-certs = { version = "0.8.1", features = [] }
 rustls-pemfile = { version = "2.2.0", features = [] }
+# Same version as hickory-resolver, so only one copy is linked.
+rustls-platform-verifier = "0.5.3"
 x509-parser = "0.17.0"
 serde = { version = "1.0.219", features = ["derive"] }
 socket2 = { version = "0.6.0", features = ["all"] }

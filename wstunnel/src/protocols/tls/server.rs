@@ -111,29 +111,22 @@ pub fn tls_connector(
     tls_client_certificate: Option<Vec<CertificateDer<'static>>>,
     tls_client_key: Option<PrivateKeyDer<'static>>,
 ) -> anyhow::Result<TlsConnector> {
-    let mut root_store = RootCertStore::empty();
-
-    // Load system certificates and add them to the root store
-    let certs = rustls_native_certs::load_native_certs();
-    certs.errors.iter().for_each(|err| {
-        warn!("cannot load system some system certificates: {err}");
-    });
-    for cert in certs.certs {
-        if let Err(err) = root_store.add(cert) {
-            warn!("cannot load a system certificate: {err:?}");
-            continue;
-        }
-    }
-
     let crypto_provider = ClientConfig::builder().crypto_provider().clone();
-    let config_builder = ClientConfig::builder_with_provider(crypto_provider);
+    let config_builder = ClientConfig::builder_with_provider(crypto_provider.clone());
     let config_builder = if let Some(ech_config) = ech_config {
         info!("Using TLS ECH (encrypted sni) with config: {:?}", ech_config);
         config_builder.with_ech(EchMode::Enable(ech_config))?
     } else {
         config_builder.with_safe_default_protocol_versions()?
     };
-    let config_builder = config_builder.with_root_certificates(root_store);
+    // Trust is evaluated by the platform. Loading the system roots into a RootCertStore does not work on
+    // iOS and tvOS, which expose none to applications.
+    let verifier: Arc<dyn ServerCertVerifier> = if tls_verify_certificate {
+        Arc::new(rustls_platform_verifier::Verifier::new().with_provider(crypto_provider))
+    } else {
+        Arc::new(NullVerifier)
+    };
+    let config_builder = config_builder.dangerous().with_custom_certificate_verifier(verifier);
 
     let mut config = match (tls_client_certificate, tls_client_key) {
         (Some(tls_client_certificate), Some(tls_client_key)) => config_builder
@@ -144,11 +137,6 @@ pub fn tls_connector(
 
     config.enable_sni = enable_sni;
     config.key_log = Arc::new(KeyLogFile::new());
-
-    // To bypass certificate verification
-    if !tls_verify_certificate {
-        config.dangerous().set_certificate_verifier(Arc::new(NullVerifier));
-    }
 
     config.alpn_protocols = alpn_protocols;
     let tls_connector = TlsConnector::from(Arc::new(config));
@@ -211,4 +199,41 @@ pub async fn connect(client_cfg: &WsClientConfig, tcp_stream: TcpStream) -> anyh
     let tls_stream = tls_connector.connect(sni, tcp_stream).await?;
 
     Ok(tls_stream)
+}
+
+#[cfg(all(test, feature = "aws-lc-rs"))]
+mod tests {
+    use super::*;
+    use crate::embedded_certificate::TLS_CERTIFICATE;
+
+    async fn handshake_with_self_signed_server(tls_verify_certificate: bool) -> std::io::Result<()> {
+        // Dev-dependencies enable ring as well, which leaves rustls without a default provider.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (certs, key) = &*TLS_CERTIFICATE;
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs.clone(), key.clone_key())
+            .unwrap();
+        let connector = tls_connector(tls_verify_certificate, vec![], true, None, None, None).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server = tokio::spawn(TlsAcceptor::from(Arc::new(server_config)).accept(server_io));
+        let client = connector
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .map(|_| ());
+        let _ = server.await.unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn self_signed_certificate_is_accepted_by_default() {
+        handshake_with_self_signed_server(false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn self_signed_certificate_is_refused_when_verifying() {
+        let err = handshake_with_self_signed_server(true).await.unwrap_err();
+        assert!(err.to_string().contains("invalid peer certificate"), "{err}");
+    }
 }
